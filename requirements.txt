@@ -1,0 +1,8 @@
+torch
+transformers>=4.56
+peft==0.19.1
+datasets
+safetensors
+numpy
+trl                # train_adapter.py only
+nvidia-ml-py       # optional: GPU energy (NVML) in eval4.py

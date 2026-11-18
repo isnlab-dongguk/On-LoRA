@@ -1,0 +1,36 @@
+{
+  "builder_name": "json",
+  "citation": "",
+  "config_name": "default",
+  "dataset_name": "flanv2",
+  "dataset_size": 3667473,
+  "description": "",
+  "download_size": 4591446,
+  "features": {
+    "inputs": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "targets": {
+      "dtype": "string",
+      "_type": "Value"
+    }
+  },
+  "homepage": "",
+  "license": "",
+  "size_in_bytes": 8258919,
+  "splits": {
+    "train": {
+      "name": "train",
+      "num_bytes": 3667473,
+      "num_examples": 10000,
+      "dataset_name": "flanv2"
+    }
+  },
+  "version": {
+    "version_str": "0.0.0",
+    "major": 0,
+    "minor": 0,
+    "patch": 0
+  }
+}
