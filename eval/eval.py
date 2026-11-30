@@ -26,7 +26,8 @@ Idle power (IDLE_S) is measured once after deploy, before the first phase.
 Phases (in this order, same process; torch peaks are reset between them):
   load_base    backbone bf16 on the GPU (LOWMEM: GPU only, torch cap)
   deploy       what the method keeps resident (MEMSTATIC <method>:resident = bytes beyond the backbone)
-  accuracy     the 240 requests: gen = ROUGE-L, cls = option-constrained exact match -> accuracy, peak memory,
+  accuracy     the 240 requests: gen = ROUGE-L, cls = option-constrained exact match (review_negative: answer
+               accepted by its first word, see ANSWER_WORDS) -> accuracy, peak memory,
                setup / TTFT / TPOT (gen only) / e2e / energy of the same requests at their natural output length,
                req/s, tok/s, J/req, J/token
   latency      LAT_WARMUP warm-up requests, then LAT_PER_TASK requests of every task (mixed order), each decoding
@@ -100,6 +101,19 @@ def clean(t):
     for s in ["\nInstruction:", "\nResponse:", "\n\n"]:
         if s in t: t = t.split(s)[0]
     return t.strip()
+
+
+# Classification tasks scored by meaning instead of exact match: the first word of the answer decides (case and
+# punctuation ignored, trailing explanation allowed). amazon_polarity_Is_this_review_negative is scored by free
+# generation (its prompt has no candidate list), and "Negative" / "Positive" answer it as well as "Yes" / "No".
+ANSWER_WORDS = {"amazon_polarity_Is_this_review_negative": {"yes": "Yes", "negative": "Yes", "no": "No", "positive": "No"}}
+
+
+def answer_of(task, pred):
+    words = ANSWER_WORDS.get(task)
+    if words is None: return pred
+    w = re.findall(r"[a-z]+", pred.strip().lower())
+    return words.get(w[0]) if w else None
 
 
 def candidates(prompt):
@@ -349,7 +363,7 @@ def run(res):
         for t in EVAL:
             refs = EV[t][1]
             per[t] = (sum(rouge_l(p, r) for p, r in zip(preds[t], refs)) / len(refs) if t in GENSET
-                      else sum(p == r for p, r in zip(preds[t], refs)) / len(refs))
+                      else sum(answer_of(t, p) == r for p, r in zip(preds[t], refs)) / len(refs))
             print(f"  {t:48} {per[t]:.3f}", flush=True)
         g = [v for t, v in per.items() if t in GENSET]; c = [v for t, v in per.items() if t not in GENSET]
         res["accuracy"] = {"gen_rougeL": sum(g) / len(g), "cls_em": sum(c) / len(c), "per_task": per}

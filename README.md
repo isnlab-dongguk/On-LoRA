@@ -185,7 +185,7 @@ Optional 2nd and 3rd arguments: methods (default `frozen oracle onlora`) and see
 
 | Phase | Measures |
 |---|---|
-| `accuracy` | ROUGE-L on generation tasks, option-constrained exact match on classification tasks; GPU memory usage; setup time, TTFT, decoding time, and energy per request |
+| `accuracy` | ROUGE-L on generation tasks, exact match on classification tasks (see below); GPU memory usage; setup time, TTFT, decoding time, and energy per request |
 | `latency` | Setup time, TTFT, and time per token with exactly 64 generated tokens |
 | `switch_cold` | The latency schedule with adapter files evicted from the OS page cache before every request |
 | `throughput` | Requests per second over 50 consecutive requests |
@@ -193,6 +193,14 @@ Optional 2nd and 3rd arguments: methods (default `frozen oracle onlora`) and see
 
 ### Metric definitions
 
+- **Classification accuracy:**
+  - A task whose prompt fixes the answer options is scored by choosing among them in one forward pass.
+    Among the unseen tasks these are `amazon_polarity_Is_this_product_review_positive` and
+    `amazon_polarity_User_recommend_this_product` (`Yes`/`No`).
+  - The other tasks are scored by exact match on the generated answer.
+  - `amazon_polarity_Is_this_review_negative` accepts the answer by meaning: its first word decides
+    (`yes`/`negative` → Yes, `no`/`positive` → No; case and punctuation ignored, trailing explanation allowed).
+    See `ANSWER_WORDS` in `eval/eval.py`.
 - **Resident memory:** the memory a method keeps beside the backbone, reported as the exact size of its tensors.
 - **Setup time:**
   - Oracle: cache lookup and adapter load.
