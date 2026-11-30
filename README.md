@@ -94,8 +94,11 @@ saved with HuggingFace `datasets`.
 | On-LoRA | First 120 examples of each seen task |
 | Evaluation | First 30 test examples of each unseen task |
 
-**Notes.** The data is released exactly as used in the paper.
+**Notes.** The data is released as used in the paper, with one label correction.
 
+- **Label correction:** in `pool_test/amazon_polarity_Is_this_review_negative`, examples 6 and 28
+  are positive reviews that were labeled `Yes` (negative). Both errors come from the original
+  `amazon_polarity` labels. Their targets are corrected to `No`.
 - The `dataset_info.json` files report each split's example count *before* sub-sampling.
   `datasets.load_from_disk` returns the actual rows.
 - FLAN often pairs one input with several targets, so 539 of the 8,400 test inputs also
