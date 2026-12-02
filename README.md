@@ -33,7 +33,7 @@ bases** and a **basis router** per adapted projection, trained once, jointly on 
 
 | Part | Contents |
 |---|---|
-| Data | The 42 FLAN tasks and the script that trains per-task LoRA adapters |
+| Data | The 42 FLAN task datasets, links to the paper's trained per-task LoRA adapters, and the script that trains them |
 | Methods | On-LoRA and two reference methods, Frozen LLM and Oracle |
 | Evaluation | Accuracy, memory, latency, throughput, and energy in one run, on a GPU server or an NVIDIA Jetson |
 
@@ -70,11 +70,24 @@ bash scripts/train.sh Qwen2.5-1.5B-Instruct
 CUDA_VISIBLE_DEVICES=0 bash scripts/run_eval.sh Qwen2.5-1.5B-Instruct
 ```
 
-## Data
+## Task datasets
 
 `data/flan42/` holds the 42 FLAN v2 tasks of the paper (18 generation, 24 classification),
 saved with HuggingFace `datasets`.
 
+**How to get them.** The datasets are part of this repository, so cloning it is enough; no
+separate download is needed. Load one split of one task with
+
+```python
+from datasets import load_from_disk
+ds = load_from_disk("data/flan42/pool_test/gem_dart")   # or pool_train/<task>
+```
+
+**What is included.**
+
+- `data/tasks.txt`: the names of the 42 tasks.
+- `data/flan42/pool_train/<task>/` and `data/flan42/pool_test/<task>/` for every task
+  (about 42 MB in total).
 - **Fields:** each example has `inputs` and `targets`.
 - **Prompt format:** every script uses `Instruction: <inputs>\nResponse:`.
 
@@ -104,6 +117,45 @@ saved with HuggingFace `datasets`.
 - FLAN often pairs one input with several targets, so 539 of the 8,400 test inputs also
   occur in the training split of their task. Among the evaluation requests this affects
   four `gem_common_gen` prompts, which only that task's Oracle adapter has seen.
+
+## Trained adapters
+
+The per-task LoRA adapters used in the paper are shared on Google Drive, one folder per backbone:
+
+| Backbone | Adapters |
+|---|---|
+| Qwen2.5-0.5B-Instruct | [Google Drive](https://drive.google.com/drive/folders/1HUvmSXYkrZrFgb3A7FDpL-ImuEnbmG4E?usp=drive_link) |
+| Qwen2.5-1.5B-Instruct | [Google Drive](https://drive.google.com/drive/folders/1utLPQWuboA0L1tY-TREpuEBGm52Ox5UX?usp=sharing) |
+| Qwen2.5-3B-Instruct | [Google Drive](https://drive.google.com/drive/folders/1-MxXnGZNWmGK37b5NMQieXaQn7gleYAc?usp=drive_link) |
+| Qwen2.5-7B-Instruct | [Google Drive](https://drive.google.com/drive/folders/1HAKCn1-3WseE9H8pKIBqiosHIqpyiuUv?usp=drive_link) |
+
+**What is included.** Each backbone folder has one subfolder per FLAN task, named as in
+`data/tasks.txt`. The 0.5B, 1.5B, and 3B folders hold exactly these 42 tasks. The 7B folder
+also holds 58 other FLAN tasks that the paper does not use; only the 42 tasks in `data/tasks.txt` are used.
+Each task subfolder is a PEFT LoRA adapter saved by `train/train_adapter.py`:
+
+| File | Contents |
+|---|---|
+| `adapter_model.safetensors` | LoRA weights (rank 32, `lora_alpha` 64, on q/k/v/up/down projections of every layer) |
+| `adapter_config.json` | PEFT configuration (`peft` 0.19.1, base model `Qwen/<backbone>`) |
+| `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` | The backbone's tokenizer, saved with the adapter |
+| `training_args.bin`, `README.md` | Training arguments and the model card written by TRL |
+
+**How to download.** The evaluation reads adapters from `adapters/<backbone>/<task>/`
+(override with `ADAPTER_DIR`). Download a backbone folder from the link above in a browser
+(Google Drive zips it) and unzip it so the task subfolders land in that path, or use `gdown`:
+
+```bash
+pip install gdown
+gdown --folder "https://drive.google.com/drive/folders/1utLPQWuboA0L1tY-TREpuEBGm52Ox5UX" \
+      -O adapters/Qwen2.5-1.5B-Instruct
+```
+
+- Oracle needs only the adapters of the 8 unseen tasks, so downloading those 8 task subfolders is enough.
+- `gdown --folder` lists at most 50 files per folder. If it stops at that limit,
+  download the task subfolders one at a time or use the browser.
+- With these adapters the Oracle results match the paper. Adapters retrained with
+  `train_adapter.py` can differ slightly (see [Training](#training)).
 
 ## Setup
 
@@ -140,6 +192,7 @@ One LoRA adapter per task, trained with TRL `SFTTrainer`.
 | Epochs / learning rate | 3 / 2e-4 |
 
 - The evaluation needs only the adapters of the 8 unseen tasks. `--tasks all` trains all 42.
+- To use the paper's adapters instead of training, download them (see [Trained adapters](#trained-adapters)).
 - Retrained adapters follow the paper's recipe but are not bit-identical to the paper's
   adapters, so Oracle results can differ slightly.
 
@@ -222,8 +275,9 @@ Optional 2nd and 3rd arguments: methods (default `frozen oracle onlora`) and see
 Override with `DATA_DIR`, `ADAPTER_DIR`, `CKPT_DIR`, `RESULTS_DIR`, and `MODEL_PATH`
 (see `utils/common.py`).
 
-Trained adapters, On-LoRA checkpoints, and result files are not tracked in this repository;
-the steps above regenerate them.
+Trained adapters, On-LoRA checkpoints, and result files are not tracked in this repository.
+The paper's adapters can be downloaded (see [Trained adapters](#trained-adapters));
+the steps above regenerate the rest.
 
 ## License
 
