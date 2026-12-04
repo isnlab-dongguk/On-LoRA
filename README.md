@@ -44,12 +44,12 @@ Each experiment below needs the trained per-task adapters ([download](#trained-a
 
 | Experiment (paper) | How to run | Where the result is |
 |---|---|---|
-| Unseen-task accuracy (Tables I, II) | `bash scripts/run_eval.sh <backbone>` | `accuracy.gen_rougeL`, `accuracy.cls_em` in `results/eval/shuffle/<backbone>/<method>_seed<s>.json` |
-| Resident memory and GPU memory usage (Fig. 4) | the same run | `resident_mb`, `memory.torch_peak_alloc_mb` |
-| Serving latency (Fig. 5) | the same run | `latency.setup_req_ms`, `latency.ttft_ms`, `latency.tpot_ms` |
-| Energy per request (Fig. 7) | the same run | `latency.energy_req_j` |
-| Adapter GPU time per request (Fig. 6) | `PHASES=gpu_time bash scripts/run_eval.sh <backbone> "oracle onlora"` | `gpu_time.adaptation_gpu_ms_per_request` in `results/gpu_time/...` |
-| Choice of hyperparameters (Table IV) | train and evaluate On-LoRA with one setting changed (below) | as for Table I/II |
+| Unseen-task accuracy | `bash scripts/run_eval.sh <backbone>` | `accuracy.gen_rougeL`, `accuracy.cls_em` in `results/eval/shuffle/<backbone>/<method>_seed<s>.json` |
+| Resident memory and GPU memory usage | the same run | `resident_mb`, `memory.torch_peak_alloc_mb` |
+| Serving latency | the same run | `latency.setup_req_ms`, `latency.ttft_ms`, `latency.tpot_ms` |
+| Energy per request | the same run | `latency.energy_req_j` |
+| Adapter GPU time per request | `PHASES=gpu_time bash scripts/run_eval.sh <backbone> "oracle onlora"` | `gpu_time.adaptation_gpu_ms_per_request` in `results/gpu_time/...` |
+| Choice of hyperparameters | train and evaluate On-LoRA with one setting changed (below) | as for Table I/II |
 
 - **Edge device:** run `bash scripts/run_jetson_eval.sh <backbone>` on the Jetson instead of `run_eval.sh`
   (same results, with the Jetson memory guard). Copy the adapters and checkpoints to the Jetson first.
