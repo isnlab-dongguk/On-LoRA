@@ -80,11 +80,6 @@ def check_adapters(pool, tasks, short):
     return ref
 
 
-def adapter_dirs(short, tasks):
-    """The adapter directories Oracle reads (eval/eval.py drops them from the OS page cache in switch_cold)."""
-    return [os.path.join(ADAPTER_DIR, short, t) for t in tasks]
-
-
 def build(base, short, tasks, cache_k):
     pool = os.path.join(ADAPTER_DIR, short)
     geo = check_adapters(pool, tasks, short)

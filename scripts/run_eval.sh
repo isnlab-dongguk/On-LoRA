@@ -15,7 +15,8 @@ METHODS=${2:-"frozen oracle onlora"}
 SEEDS=${3:-"0 1 2"}
 PY=${PY:-python}
 export ORDER=${ORDER:-shuffle} LOWMEM=1
-RES=${RESULTS_DIR:-results}/eval/$ORDER
+KIND=eval; [[ ${PHASES:-} == gpu_time ]] && KIND=gpu_time      # same paths as eval/eval.py
+RES=${RESULTS_DIR:-results}/$KIND/$ORDER
 for model in $MODELS; do
   LOG=$RES/$model/logs; mkdir -p "$LOG"
   for seed in $SEEDS; do
@@ -26,7 +27,7 @@ for model in $MODELS; do
       SEED=$seed $PY eval/eval.py "$model" "$m" > "$LOG/${m}_seed$seed.log" 2>&1
       rc=$?
       case $rc in 0) echo "[ok  ]";; 3) echo "[oom ]";; *) echo "[FAIL] rc=$rc  (see $LOG/${m}_seed$seed.log)";; esac
-      grep -E '^(RESULT|LATENCY|THROUGHPUT|ADAPTER_OP)' "$LOG/${m}_seed$seed.log" | sed 's/^/       /'
+      grep -E '^(RESULT|LATENCY|GPU_TIME)' "$LOG/${m}_seed$seed.log" | sed 's/^/       /'
     done
   done
 done

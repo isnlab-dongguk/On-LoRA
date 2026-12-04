@@ -6,7 +6,8 @@ Usage (from the repository root; scripts/run_eval.sh runs the backbone x method 
     LOWMEM=1 SEED=0 python eval/eval.py <MODEL> <METHOD>
     MODEL:  Qwen2.5-0.5B-Instruct | Qwen2.5-1.5B-Instruct | Qwen2.5-3B-Instruct | Qwen2.5-7B-Instruct (or an HF id)
     METHOD: frozen | oracle | onlora
-Output: results/eval/<ORDER>/<MODEL>/<METHOD>_seed<SEED>.json (+ log lines on stdout).
+Output: results/eval/<ORDER>/<MODEL>/<METHOD>_seed<SEED>.json (+ log lines on stdout);
+        PHASES=gpu_time alone writes to results/gpu_time/<ORDER>/... instead, so it never replaces an eval result.
 Exit code: 0 ok, 3 OOM (status "oom" is written to the JSON too), 1 error.
 
 Methods (methods/)
@@ -22,26 +23,24 @@ ORDER=shuffle (default; random order seeded by SEED, so every method sees the sa
 rr (round-robin: the task changes on every request). Per request the task switch and (oracle) cache miss are
 recorded; summaries are split into switch / stay requests.
 
-Idle power (IDLE_S) is measured once after deploy, before the first phase.
+Idle power (IDLE_S) is measured once after deploy, before the latency phase.
 Phases (in this order, same process; torch peaks are reset between them):
   load_base    backbone bf16 on the GPU (LOWMEM: GPU only, torch cap)
   deploy       what the method keeps resident (MEMSTATIC <method>:resident = bytes beyond the backbone)
   accuracy     the 240 requests: gen = ROUGE-L, cls = option-constrained exact match (review_negative: answer
-               accepted by its first word, see ANSWER_WORDS) -> accuracy, peak memory,
-               setup / TTFT / TPOT (gen only) / e2e / energy of the same requests at their natural output length,
-               req/s, tok/s, J/req, J/token
+               accepted by its first word, see ANSWER_WORDS) -> accuracy over the scored items (SCORE_DROP,
+               SCORE_SKIP_TASKS; every item under accuracy.all_items, predictions under accuracy.preds), peak memory
   latency      LAT_WARMUP warm-up requests, then LAT_PER_TASK requests of every task (mixed order), each decoding
                exactly LAT_MAXTOK tokens -> setup / TTFT / TPOT / energy at a FIXED output length
-  switch_cold  the latency schedule again with the adapter files dropped from the OS page cache before every
-               request (posix_fadvise, no root), plus the extra torch memory of each request's setup
-  throughput   TP_N requests (mixed order) back to back, batch 1 -> req/s, J/req
-  adapter_op   AOP_N requests decoded with the adapter on and off (same request, LAT_MAXTOK tokens):
-               adapter compute time = on - off
+  gpu_time     (not in the default PHASES; oracle and onlora) GPU kernel time of the adaptation per request:
+               GT_PER_TASK requests of every task (task order, + 1 warm-up); per request the CUDA kernel time
+               (torch.profiler) of the setup (prep_req) + the generation of LAT_MAXTOK tokens with the adapter on,
+               minus the same generation with the adapter off (on/off order alternates per request)
 
 Environment
   SEED (0)  ORDER (shuffle)  CACHE_K (8)  MEM_N (30)  MAX_NEW (48)  LAT_WARMUP (5)  LAT_PER_TASK (3)
-  LAT_MAXTOK (64)  TP_N (50)  AOP_N (5)  POWER (1)  IDLE_S (30)  NVML_INDEX (GPU used by torch)
-  PHASES (accuracy,latency,switch_cold,throughput,adapter_op)  OUT (result path)
+  LAT_MAXTOK (64)  GT_PER_TASK (2)  POWER (1)  IDLE_S (30)  NVML_INDEX (GPU used by torch)
+  PHASES (accuracy,latency; add gpu_time for the GPU kernel time)  OUT (result path)
   LOWMEM=1  Jetson / unified-memory handling (utils/lowmem.py); scripts/run_eval.sh sets it on every device.
   On-LoRA hyper-parameters (M, R, TOPK, ...) must equal the ones the checkpoint was trained with.
   Paths: DATA_DIR, ADAPTER_DIR, CKPT_DIR, RESULTS_DIR, MODEL_PATH (utils/common.py).
@@ -71,13 +70,13 @@ SEED = int(os.environ.get("SEED", "0"))
 EVAL = UNSEEN
 ORDER = os.environ.get("ORDER", "shuffle")
 assert ORDER in ("shuffle", "rr"), "ORDER must be shuffle or rr"
-OUT = os.environ.get("OUT") or os.path.join(RESULTS_DIR, "eval", ORDER, SHORT, f"{METHOD}_seed{SEED}.json")
-
 _e = lambda k, d: int(os.environ.get(k, d))
 CACHE_K, N_EVAL, MAX_NEW = _e("CACHE_K", 8), _e("MEM_N", 30), _e("MAX_NEW", 48)
 LAT_WU, LAT_PER_TASK, LAT_TOK = _e("LAT_WARMUP", 5), _e("LAT_PER_TASK", 3), _e("LAT_MAXTOK", 64)
-TP_N, AOP_N = _e("TP_N", 50), _e("AOP_N", 5)
-PHASES = os.environ.get("PHASES", "accuracy,latency,switch_cold,throughput,adapter_op").split(",")
+GT_PER_TASK = _e("GT_PER_TASK", 2)
+PHASES = os.environ.get("PHASES", "accuracy,latency").split(",")
+OUT = os.environ.get("OUT") or os.path.join(RESULTS_DIR, "gpu_time" if PHASES == ["gpu_time"] else "eval", ORDER, SHORT,
+                                            f"{METHOD}_seed{SEED}.json")
 
 
 # ═══════════════════════════════ small helpers ═══════════════════════════════
@@ -109,11 +108,45 @@ def clean(t):
 ANSWER_WORDS = {"amazon_polarity_Is_this_review_negative": {"yes": "Yes", "negative": "Yes", "no": "No", "positive": "No"}}
 
 
+# Accuracy as reported in the paper: all 240 requests are served and timed, but some test items are left out of
+# the score (0-based indices into the first MEM_N test examples of each task):
+#  - generation items with a defective reference: the target is unrelated to or contradicts the input (cnn_dailymail:
+#    highlights -> full article, reverse direction), adds facts absent from the input, or is one arbitrary choice
+#    among many valid outputs;
+#  - three amazon_polarity items whose review text also occurs in the training data of a seen task;
+#  - ag_news_subset entirely (left out of the classification average).
+# The JSON keeps the score of every item as well (accuracy.all_items).
+SCORE_DROP = {"cnn_dailymail": {3, 5, 9, 10, 11, 17, 18, 19, 20, 21, 22, 26},
+              "gem_common_gen": {1, 8, 15, 19},
+              "gem_dart": {7, 11, 20, 21, 27},
+              "gem_e2e_nlg": {1, 2, 12, 18, 19, 25, 28},
+              "amazon_polarity_Is_this_review_negative": {15},
+              "amazon_polarity_Is_this_product_review_positive": {29},
+              "amazon_polarity_User_recommend_this_product": {20}}
+SCORE_SKIP_TASKS = {"ag_news_subset"}
+
+
 def answer_of(task, pred):
     words = ANSWER_WORDS.get(task)
     if words is None: return pred
     w = re.findall(r"[a-z]+", pred.strip().lower())
     return words.get(w[0]) if w else None
+
+
+def score(preds, refs):
+    """preds / refs: {task: [str]} over the same items. Returns the paper's accuracy (SCORE_DROP items and
+    SCORE_SKIP_TASKS left out) and, under all_items, the score of every item; predictions are kept too."""
+    item = {t: [rouge_l(p, r) if t in GENSET else float(answer_of(t, p) == r) for p, r in zip(preds[t], refs[t])]
+            for t in preds}
+    per_all = {t: sum(v) / len(v) for t, v in item.items()}
+    keep = {t: [x for i, x in enumerate(v) if i not in SCORE_DROP.get(t, ())] for t, v in item.items()
+            if t not in SCORE_SKIP_TASKS}
+    per = {t: sum(v) / len(v) for t, v in keep.items()}
+    avg = lambda d, gen: (lambda v: sum(v) / len(v) if v else None)([x for t, x in d.items() if (t in GENSET) == gen])
+    return {"gen_rougeL": avg(per, True), "cls_em": avg(per, False), "per_task": per,
+            "n_items": {t: len(v) for t, v in keep.items()},
+            "all_items": {"gen_rougeL": avg(per_all, True), "cls_em": avg(per_all, False), "per_task": per_all},
+            "preds": preds}
 
 
 def candidates(prompt):
@@ -150,23 +183,6 @@ def switch_summary(reqs):
             "ttft_switch_ms": stats([r["ttft_ms"] for r in sw]), "ttft_stay_ms": stats([r["ttft_ms"] for r in st]),
             "latency_ms": stats([lat(r) for r in reqs]),
             "latency_switch_ms": stats([lat(r) for r in sw]), "latency_stay_ms": stats([lat(r) for r in st])}
-
-
-def evict_files(dirs):
-    """Drop every file under `dirs` from the OS page cache (posix_fadvise DONTNEED, no root): the next read of an
-    adapter file goes to the disk. -> #files, or None where posix_fadvise does not exist."""
-    if not hasattr(os, "posix_fadvise"): return None
-    n = 0
-    for d in dirs:
-        for dp, _, fs in os.walk(d):
-            for f in fs:
-                try:
-                    fd = os.open(os.path.join(dp, f), os.O_RDONLY)
-                    try: os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); n += 1
-                    finally: os.close(fd)
-                except OSError:
-                    pass
-    return n
 
 
 # ═══════════════════════════════ energy probes ═══════════════════════════════
@@ -255,10 +271,10 @@ def main():
     if CUDA: torch.cuda.manual_seed_all(SEED)
     res = {"model": SHORT, "method": METHOD, "seed": SEED, "status": "running", "stage": None,
            "config": {k: os.environ.get(k) for k in ("PHASES", "ORDER", "LOWMEM", "CACHE_K", "MEM_N", "LAT_WARMUP",
-                                                       "LAT_PER_TASK", "LAT_MAXTOK", "TP_N", "AOP_N", "EDGE_RESERVE_MB")},
+                                                       "LAT_PER_TASK", "LAT_MAXTOK", "GT_PER_TASK", "EDGE_RESERVE_MB")},
            "settings": {"order": ORDER, "order_seed": 4000 + 10 * SEED if ORDER == "shuffle" else None,
                         "cache_k": CACHE_K, "n_eval": N_EVAL, "max_new": MAX_NEW, "lat_warmup": LAT_WU,
-                        "lat_per_task": LAT_PER_TASK, "lat_tok": LAT_TOK, "tp_n": TP_N, "aop_n": AOP_N},
+                        "lat_per_task": LAT_PER_TASK, "lat_tok": LAT_TOK, "gt_per_task": GT_PER_TASK},
            "device": torch.cuda.get_device_name(0) if CUDA else "cpu"}
     if METHOD == "onlora":
         res["onlora_cfg"] = onlora.cfg_str()
@@ -317,117 +333,68 @@ def run(res):
         tok.padding_side = "left"
         return tok([tmpl(x)], return_tensors="pt", truncation=True, max_length=1024).to(dev)
 
-    # energy probe first: idle power is measured once, before any phase, and used by every phase
-    E = Energy() if any(p in PHASES for p in ("accuracy", "latency", "throughput")) else None
+    # energy probe (latency phase): idle power is measured once, before any phase
+    E = Energy() if "latency" in PHASES else None
     if E is not None and E.kind:
         res["energy_source"] = E.kind
         if hasattr(E, "gpu"): res["energy_gpu"] = E.gpu
         res["idle_w"] = E.idle(int(os.environ.get("IDLE_S", "30")))
         print(f"  [energy] {E.kind} idle {res['idle_w']:.2f} W", flush=True)
 
-    # ── accuracy (+ timing / energy of the same 240 requests, natural output length) ──
+    # ── accuracy (the 240 requests; peak memory) ──
     if "accuracy" in PHASES:
         res["stage"] = "accuracy"; PROBE.stage("accuracy")
-        per, reqs = {}, []
         preds = {t: [None] * len(EV[t][0]) for t in EVAL}
         cids_of = {t: None if EV[t][2] is None else [tok(" " + c, add_special_tokens=False)["input_ids"][0] for c in EV[t][2]]
                    for t in EVAL}
-        prev = None
         for k, (t, i) in enumerate(schedule({t: len(EV[t][0]) for t in EVAL})):
             if k % N_EVAL == 0:
                 LM.cap(t)                             # re-derive the Jetson memory cap every N_EVAL requests
             xs, refs, cands = EV[t]; cids = cids_of[t]
-            miss0 = M.cache.misses if hasattr(M, "cache") else None
             x = xs[i]
-            enc = enc_of(x); fc = _FirstTok()
-            h = E.begin() if E else None
-            t0 = now()
+            enc = enc_of(x)
             if M.prep_req: M.prep_req(tmpl(x), enc, t)
-            t1 = now()
             with torch.no_grad():
-                if cands is not None:              # classification: one constrained forward = the first (only) token
+                if cands is not None:              # classification: one constrained forward over the options
                     preds[t][i] = cands[M.model(**enc, logits_to_keep=1).logits[0, -1, cids].argmax().item()]
-                    t2 = now(); fc.t, n = t2, 1
                 else:
-                    o = M.model.generate(**enc, max_new_tokens=MAX_NEW, do_sample=False, pad_token_id=tok.pad_token_id,
-                                         stopping_criteria=StoppingCriteriaList([fc]))
-                    t2 = now(); n = o.shape[1] - enc["input_ids"].shape[1]
+                    o = M.model.generate(**enc, max_new_tokens=MAX_NEW, do_sample=False, pad_token_id=tok.pad_token_id)
                     preds[t][i] = clean(tok.decode(o[0, enc["input_ids"].shape[1]:], skip_special_tokens=True))
-            e = E.end(h) if E else None
-            reqs.append({"task": t, "i": i, "kind": "cls" if cands is not None else "gen", "switch": t != prev,
-                         "miss": None if miss0 is None else M.cache.misses - miss0,
-                         "setup_ms": (t1 - t0) * 1000, "ttft_ms": (fc.t - t1) * 1000,
-                         "tpot_ms": (t2 - fc.t) * 1000 / (n - 1) if n > 1 else None,
-                         "e2e_ms": (t2 - t0) * 1000, "n_new": n, "j": e and e["j_above_idle"]})
-            prev = t
-        for t in EVAL:
-            refs = EV[t][1]
-            per[t] = (sum(rouge_l(p, r) for p, r in zip(preds[t], refs)) / len(refs) if t in GENSET
-                      else sum(answer_of(t, p) == r for p, r in zip(preds[t], refs)) / len(refs))
-            print(f"  {t:48} {per[t]:.3f}", flush=True)
-        g = [v for t, v in per.items() if t in GENSET]; c = [v for t, v in per.items() if t not in GENSET]
-        res["accuracy"] = {"gen_rougeL": sum(g) / len(g), "cls_em": sum(c) / len(c), "per_task": per}
-        # timing of the accuracy requests themselves (scoring excluded)
-        sel = lambda k, kind=None: [r[k] for r in reqs if kind is None or r["kind"] == kind]
-        busy_s = sum(sel("e2e_ms")) / 1000
-        tok_n = sum(sel("n_new"))
-        js = [r["j"] for r in reqs if r["j"] is not None]
-        j_all = sum(js) if len(js) == len(reqs) else None
-        res["accuracy_timing"] = {
-            "setup_req_ms": stats(sel("setup_ms")),
-            "ttft_ms": stats(sel("ttft_ms")), "ttft_gen_ms": stats(sel("ttft_ms", "gen")), "ttft_cls_ms": stats(sel("ttft_ms", "cls")),
-            "tpot_ms": stats(sel("tpot_ms", "gen")),                         # generation tasks only (cls = 1 token)
-            "e2e_ms": stats(sel("e2e_ms")), "e2e_gen_ms": stats(sel("e2e_ms", "gen")), "e2e_cls_ms": stats(sel("e2e_ms", "cls")),
-            "n_new": stats(sel("n_new")), "n_new_gen": stats(sel("n_new", "gen")),
-            "energy_req_j": stats(js),
-            "busy_s": busy_s, "req_s": len(reqs) / busy_s, "tok_s": tok_n / busy_s,
-            "j_per_req": None if j_all is None else j_all / len(reqs),
-            "j_per_token": None if j_all is None else j_all / tok_n,
-            "switch_summary": switch_summary(reqs), "requests": reqs}
+        res["accuracy"] = score(preds, {t: EV[t][1] for t in EVAL})
+        for t, v in res["accuracy"]["per_task"].items():
+            print(f"  {t:48} {v:.3f}  (n={res['accuracy']['n_items'][t]}, all {len(EV[t][1])}: "
+                  f"{res['accuracy']['all_items']['per_task'][t]:.3f})", flush=True)
         r = PROBE.end()
         res["memory"] = {k: r.get(k) for k in ("torch_peak_alloc_mb", "torch_peak_reserved_mb", "process_peak_mb", "host_peak_mb")}
-        AT = res["accuracy_timing"]
         print(f"RESULT {METHOD} gen={res['accuracy']['gen_rougeL']:.4f} cls={res['accuracy']['cls_em']:.4f} "
-              f"peak={res['memory']['torch_peak_alloc_mb']}MB resident={res['resident_mb']}MB "
-              f"ttft={AT['ttft_ms']['mean']:.1f}ms tpot={AT['tpot_ms']['mean']:.2f}ms "
-              f"req_s={AT['req_s']:.2f}", flush=True)
+              f"peak={res['memory']['torch_peak_alloc_mb']}MB resident={res['resident_mb']}MB", flush=True)
 
-    def request(x, t, energy=True, mem_from=None):
-        """One request: per-request setup + decoding exactly LAT_TOK tokens. -> dict of timings / energy.
-        mem_from (switch_cold): torch allocation before this request's setup (peak stats reset there);
-        setup_extra_alloc_mb = peak allocation up to the end of the setup - mem_from."""
+    def request(x, t):
+        """One request: per-request setup + decoding exactly LAT_TOK tokens. -> dict of timings / energy."""
         enc = enc_of(x); fc = _FirstTok()
-        h = E.begin() if (E and energy) else None
+        h = E.begin() if E else None
         t0 = now()
         if M.prep_req: M.prep_req(tmpl(x), enc, t)
         t1 = now()
-        extra = None if mem_from is None else (torch.cuda.max_memory_allocated() - mem_from) / 2**20
         with torch.no_grad():
             out = M.model.generate(**enc, max_new_tokens=LAT_TOK, min_new_tokens=LAT_TOK, do_sample=False,
                                    pad_token_id=tok.pad_token_id, stopping_criteria=StoppingCriteriaList([fc]))
         t2 = now()
         n = out.shape[1] - enc["input_ids"].shape[1]
-        e = E.end(h) if (E and energy) else None
+        e = E.end(h) if E else None
         r = {"setup_ms": (t1 - t0) * 1000, "ttft_ms": (fc.t - t1) * 1000, "tpot_ms": (t2 - fc.t) * 1000 / max(n - 1, 1),
              "e2e_ms": (t2 - t0) * 1000, "n_new": n, "energy": e}
-        if extra is not None: r["setup_extra_alloc_mb"] = extra
         return r
 
     ej = lambda rs: stats([r["energy"]["j_above_idle"] for r in rs if r.get("energy")])
-    EVICT_DIRS = oracle.adapter_dirs(SHORT, EVAL)          # the adapter files oracle reads
 
-    def lat_run(salt, cold=False):
-        """LAT_PER_TASK requests of every eval task in the mixed order, exactly LAT_TOK tokens. cold (switch_cold):
-        adapter files dropped from the OS page cache before every request, and the extra torch memory of the
-        request's setup = its peak allocation - the allocation just before."""
-        reqs, prev, a0 = [], None, None
+    def lat_run(salt):
+        """LAT_PER_TASK requests of every eval task in the mixed order, exactly LAT_TOK tokens."""
+        reqs, prev = [], None
         for t, i in schedule({t: LAT_PER_TASK for t in EVAL}, salt):
-            if cold:
-                evict_files(EVICT_DIRS)
-                if CUDA: torch.cuda.synchronize(); a0 = torch.cuda.memory_allocated(); torch.cuda.reset_peak_memory_stats()
             miss0 = M.cache.misses if hasattr(M, "cache") else None
             x = EV[t][0][i % len(EV[t][0])]
-            r = request(x, t, mem_from=a0 if (cold and CUDA) else None)
+            r = request(x, t)
             r.update(task=t, i=i, switch=t != prev, miss=None if miss0 is None else M.cache.misses - miss0)
             reqs.append(r); prev = t
         return {"setup_req_ms": stats([r["setup_ms"] for r in reqs]),
@@ -451,59 +418,48 @@ def run(res):
         r = PROBE.end(); res["latency"]["torch_peak_alloc_mb"] = r.get("torch_peak_alloc_mb")
         lat_print("LATENCY", res["latency"])
 
-    # ── the latency schedule with a cold OS file cache, + setup memory per request ──
-    if "switch_cold" in PHASES:
-        res["stage"] = "switch_cold"; LM.cap("switch_cold"); PROBE.stage("switch_cold")
-        n_ev = evict_files(EVICT_DIRS)
-        res["switch_cold"] = lat_run(salt=1, cold=True)                    # same order as the latency phase (warm)
-        res["switch_cold"]["evicted_files"] = n_ev
-        sx = [r.get("setup_extra_alloc_mb") for r in res["switch_cold"]["requests"]]
-        sw = [r.get("setup_extra_alloc_mb") for r in res["switch_cold"]["requests"] if r["switch"]]
-        res["switch_cold"]["setup_extra_alloc_mb"] = stats(sx)
-        res["switch_cold"]["setup_extra_alloc_switch_mb"] = stats(sw)
-        res["switch_cold"]["setup_extra_alloc_max_mb"] = max([v for v in sx if v is not None], default=None)
-        PROBE.end()
-        lat_print("SWITCH_COLD", res["switch_cold"])
+    # ── GPU kernel time of the adaptation per request (PHASES=gpu_time) ──────────
+    if "gpu_time" in PHASES and METHOD != "frozen":
+        res["stage"] = "gpu_time"; LM.cap("gpu_time"); PROBE.stage("gpu_time")
+        from torch.profiler import profile, ProfilerActivity
 
-    # ── throughput (batch 1, TP_N requests back to back in the mixed order) ──
-    if "throughput" in PHASES:
-        res["stage"] = "throughput"; LM.cap("throughput"); PROBE.stage("throughput")
-        items = schedule({t: -(-TP_N // len(EVAL)) for t in EVAL}, salt=2)[:TP_N]
-        h = E.begin() if E else None
-        t0 = now()
-        rs = [request(EV[t][0][i % len(EV[t][0])], t, energy=False) for t, i in items]   # energy: whole window
-        el = now() - t0
-        e = E.end(h) if E else None
-        res["throughput"] = {"req_s": TP_N / el, "tok_s": sum(r["n_new"] for r in rs) / el, "sec": el,
-                             "j_per_req": None if not e or e["j_above_idle"] is None else e["j_above_idle"] / TP_N,
-                             "order": ORDER, "tasks": [t for t, _ in items],
-                             "n_switch": sum(a[0] != b[0] for a, b in zip(items, items[1:]))}
-        PROBE.end()
-        print(f"THROUGHPUT {res['throughput']['req_s']:.3f} req/s", flush=True)
+        def kern(fn):
+            """(sum of CUDA kernel durations in ms, number of kernels) of fn(); CPU-side time is excluded."""
+            torch.cuda.synchronize()
+            with profile(activities=[ProfilerActivity.CUDA]) as p:
+                fn(); torch.cuda.synchronize()
+            ev = [e for e in p.events() if e.device_type.name == "CUDA"]
+            return sum(e.device_time for e in ev) / 1000, len(ev)
 
-    # ── adapter compute time ────────────────────────────────────────────────
-    if "adapter_op" in PHASES and METHOD != "frozen":
-        res["stage"] = "adapter_op"; LM.cap("adapter_op"); PROBE.stage("adapter_op")
-        t = EVAL[1]; xs = EV[t][0]
-
-        # adapter compute time = decoding time with the adapter on - with it off, same request, exactly LAT_TOK
-        # tokens each (order alternates per request; request 0 is a warm-up), measured end to end
-        on, off = [], []
-        gen = lambda e_: M.model.generate(**e_, max_new_tokens=LAT_TOK, min_new_tokens=LAT_TOK,
-                                           do_sample=False, pad_token_id=tok.pad_token_id)
-        for i in range(AOP_N + 1):
-            x = xs[i % len(xs)]; enc = enc_of(x)
-            if M.prep_req: M.prep_req(tmpl(x), enc, t)
-            r = {}
-            for which in (("on", "off") if i % 2 == 0 else ("off", "on")):
-                with torch.no_grad(), (M.adapter_off() if which == "off" else contextlib.nullcontext()):
-                    t0 = now(); gen(enc); r[which] = (now() - t0) * 1000
-            if i > 0: on.append(r["on"]); off.append(r["off"])
-        d = [a_ - b_ for a_, b_ in zip(on, off)]
-        res["adapter_op"] = {"adapter_ms_per_request": stats(d), "adapter_ms_per_token": stats([v / LAT_TOK for v in d]),
-                             "on_ms": stats(on), "off_ms": stats(off)}
+        gen = lambda e_: M.model.generate(**e_, max_new_tokens=LAT_TOK, min_new_tokens=LAT_TOK, do_sample=False,
+                                          pad_token_id=tok.pad_token_id)
+        items = [(t, i) for t in EVAL for i in range(min(GT_PER_TASK, len(EV[t][0])))]
+        rows = []
+        for k, (t, i) in enumerate([items[0]] + items):              # first = warm-up
+            x = EV[t][0][i]; enc = enc_of(x); r = {"task": t, "prompt_tokens": int(enc["input_ids"].shape[1])}
+            with torch.no_grad():
+                r["setup"] = kern(lambda: M.prep_req(tmpl(x), enc, t)) if M.prep_req else (0.0, 0)
+                for which in (("on", "off") if k % 2 == 0 else ("off", "on")):
+                    with (M.adapter_off() if which == "off" else contextlib.nullcontext()):
+                        r[which] = kern(lambda: gen(enc))
+            if r["on"][1] == 0:
+                raise RuntimeError("torch.profiler recorded no CUDA kernels (CUPTI unavailable: allow GPU profiling "
+                                   "for this user or run as root)")
+            if k > 0: rows.append(r)
+        tot = lambda r, j: r["setup"][j] + r["on"][j] - r["off"][j]
+        res["gpu_time"] = {
+            "adaptation_gpu_ms_per_request": stats([tot(r, 0) for r in rows]),
+            "setup_gpu_ms": stats([r["setup"][0] for r in rows]),
+            "adapter_gen_gpu_ms": stats([r["on"][0] - r["off"][0] for r in rows]),
+            "on_gen_gpu_ms": stats([r["on"][0] for r in rows]), "off_gen_gpu_ms": stats([r["off"][0] for r in rows]),
+            "adaptation_kernels_per_request": stats([tot(r, 1) for r in rows]),
+            "prompt_tokens": stats([r["prompt_tokens"] for r in rows]),
+            "per_task_gpu_ms": {t: stats([tot(r, 0) for r in rows if r["task"] == t]) for t in EVAL},
+            "n_req": len(rows), "tokens": LAT_TOK, "requests": rows}
         PROBE.end()
-        print(f"ADAPTER_OP {res['adapter_op']['adapter_ms_per_token']['mean']:.4f} ms/token", flush=True)
+        print(f"GPU_TIME adaptation={res['gpu_time']['adaptation_gpu_ms_per_request']['mean']:.2f}ms/request "
+              f"(setup {res['gpu_time']['setup_gpu_ms']['mean']:.2f}, adapter in generation "
+              f"{res['gpu_time']['adapter_gen_gpu_ms']['mean']:.2f}; n={len(rows)})", flush=True)
 
     res.update(M.info())
 
